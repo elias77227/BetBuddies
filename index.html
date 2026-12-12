@@ -30,6 +30,7 @@
     .nav { position: fixed; bottom: 0; left: 50%; transform: translateX(-50%); width: 100%; max-width: 440px; background: #09090b; border-top: 1px solid #27272a; display: grid; grid-template-columns: repeat(4, 1fr); padding: 8px 0; }
     .nav button { background: none; border: none; color: #71717a; font-size: 11px; display: flex; flex-direction: column; align-items: center; gap: 2px; cursor: pointer; }
     .nav button.act { color: #10b981; font-weight: 700; }
+    .err { background: #4c0519; border: 1px solid #f43f5e; color: #fecdd3; padding: 10px; border-radius: 10px; font-size: 12px; display: none; }
     .toast { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); width: 90%; max-width: 380px; padding: 10px 14px; border-radius: 10px; background: #064e3b; color: #fff; font-size: 13px; display: none; z-index: 50; }
   </style>
 </head>
@@ -41,10 +42,10 @@
     const SUPABASE_ANON_KEY = 'sb_publishable_kkt1MA4Hnzoraig2xT66Lw_7clY2huM';
     const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
 
-    let S = { ses: null, me: null, prof: {}, cir: [], mem: {}, bets: [], tx: [], tab: 'bets', reg: false, add: false };
-    let busy = false, rt = null;
+    let S = { ses: null, me: null, prof: {}, cir: [], mem: {}, bets: [], tx: [], tab: 'bets', reg: false, add: false, loadErr: '' };
+    let loadBusy = false, authBusy = false, rt = null;
 
-    const val = id => document.getElementById(id).value;
+    const val = id => (document.getElementById(id)?.value || '');
     const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
     const fmt = d => new Date(d).toLocaleString('de-DE', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' });
     const toLoc = d => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -62,7 +63,7 @@
       el.textContent = t;
       el.style.background = err ? '#881337' : '#065f46';
       el.style.display = 'block';
-      setTimeout(() => el.style.display = 'none', 3200);
+      setTimeout(() => el.style.display = 'none', 3500);
     }
 
     function friends() {
@@ -72,8 +73,9 @@
     }
 
     async function loadAll() {
-      if (!sb || !S.ses || busy) return;
-      busy = true;
+      if (!sb || !S.ses || loadBusy) return;
+      loadBusy = true;
+      S.loadErr = '';
       try {
         const [p, c, m, b, t] = await Promise.all([
           sb.from('profiles').select('*'),
@@ -82,13 +84,14 @@
           sb.from('bets').select('*, wagers(*)').order('created_at', { ascending: false }),
           sb.from('transactions').select('*').order('created_at', { ascending: false }).limit(40)
         ]);
-        if (p.data) { S.prof = {}; p.data.forEach(x => S.prof[x.id] = x); S.me = S.prof[S.ses.user.id]; }
+        if (p.error) S.loadErr = p.error.message;
+        if (p.data) { S.prof = {}; p.data.forEach(x => S.prof[x.id] = x); S.me = S.prof[S.ses.user.id] || null; }
         if (c.data) S.cir = c.data;
         if (m.data) { S.mem = {}; m.data.forEach(x => (S.mem[x.circle_id] ??= []).push(x.user_id)); }
         if (b.data) S.bets = b.data;
         if (t.data) S.tx = t.data;
-      } catch (e) {}
-      busy = false;
+      } catch (e) { S.loadErr = e.message; }
+      loadBusy = false;
       render();
     }
 
@@ -105,19 +108,33 @@
         .subscribe();
     }
 
-    async function authSub(e) {
-      e.preventDefault();
+    async function authSub() {
+      if (!sb || authBusy) return;
+      const eb = document.getElementById('a_err');
+      const showErr = t => { if (eb) { eb.textContent = t; eb.style.display = 'block'; } msg(t, true); };
       const mail = val('a_m').trim(), pw = val('a_p');
-      if (S.reg) {
-        const { data, error } = await sb.auth.signUp({ email: mail, password: pw, options: { data: { username: val('a_u').trim() } } });
-        if (error) return msg(error.message, true);
-        if (!data.session) return msg('Bitte E-Mail bestätigen (oder in Supabase "Confirm email" ausschalten).');
-        S.ses = data.session; setupRT(); await loadAll(); msg('Willkommen! +50 Punkte 🎉');
-      } else {
-        const { data, error } = await sb.auth.signInWithPassword({ email: mail, password: pw });
-        if (error) return msg(error.message, true);
-        S.ses = data.session; setupRT(); await loadAll();
-      }
+      if (!mail || !mail.includes('@')) return showErr('Bitte gültige E-Mail-Adresse eingeben.');
+      if (pw.length < 6) return showErr('Passwort muss mindestens 6 Zeichen haben.');
+      if (S.reg && val('a_u').trim().length < 2) return showErr('Benutzername muss mindestens 2 Zeichen haben.');
+
+      authBusy = true;
+      if (eb) eb.style.display = 'none';
+      try {
+        if (S.reg) {
+          const { data, error } = await sb.auth.signUp({ email: mail, password: pw, options: { data: { username: val('a_u').trim() } } });
+          if (error) { authBusy = false; return showErr(error.message); }
+          if (!data.session) { authBusy = false; return showErr('Account erstellt! Bitte "Confirm email" in Supabase ausschalten oder E-Mail bestätigen.'); }
+          S.ses = data.session;
+        } else {
+          const { data, error } = await sb.auth.signInWithPassword({ email: mail, password: pw });
+          if (error) { authBusy = false; return showErr(error.message); }
+          S.ses = data.session;
+        }
+        setupRT();
+        await loadAll();
+        if (S.me) msg(S.reg ? 'Willkommen! +50 Punkte 🎉' : 'Angemeldet!');
+      } catch (e) { showErr(e.message || 'Fehler bei Anmeldung'); }
+      authBusy = false;
     }
 
     async function rpc(fn, args, ok) {
@@ -143,18 +160,19 @@
     const logout = async () => { await sb.auth.signOut(); if (rt) { sb.removeChannel(rt); rt = null; } S.ses = S.me = null; render(); };
 
     function renderAuth() {
-      return `<div class="main" style="margin-top:40px">
+      return `<div class="main" style="margin-top:30px">
         <h2 style="text-align:center">👀 BetBuddies (+50 Pkt Bonus)</h2>
         <div class="g2">
-          <button class="btn ${!S.reg?'btn-p':''}" onclick="S.reg=false;render()">Login</button>
-          <button class="btn ${S.reg?'btn-p':''}" onclick="S.reg=true;render()">Registrieren</button>
+          <button type="button" class="btn ${!S.reg?'btn-p':''}" onclick="S.reg=false;render()">Login</button>
+          <button type="button" class="btn ${S.reg?'btn-p':''}" onclick="S.reg=true;render()">Registrieren</button>
         </div>
-        <form onsubmit="authSub(event)" class="card">
-          ${S.reg ? '<input id="a_u" class="inp" placeholder="Benutzername" required>' : ''}
-          <input id="a_m" type="email" class="inp" placeholder="E-Mail" required>
-          <input id="a_p" type="password" minlength="6" class="inp" placeholder="Passwort (min. 6)" required>
-          <button class="btn btn-p">${S.reg ? 'Registrieren (+50 Pkt)' : 'Einloggen'}</button>
-        </form>
+        <div class="card">
+          ${S.reg ? '<input id="a_u" class="inp" placeholder="Benutzername">' : ''}
+          <input id="a_m" type="email" class="inp" placeholder="E-Mail">
+          <input id="a_p" type="password" class="inp" placeholder="Passwort (min. 6 Zeichen)">
+          <div id="a_err" class="err"></div>
+          <button type="button" class="btn btn-p" onclick="authSub()">${S.reg ? 'Registrieren (+50 Pkt)' : 'Einloggen'}</button>
+        </div>
       </div>`;
     }
 
@@ -233,7 +251,11 @@
     function render() {
       const app = document.getElementById('app');
       if (!sb) { app.innerHTML = '<div class="main card">Internet prüfen (Supabase lädt nicht).</div>'; return; }
-      if (!S.ses || !S.me) { app.innerHTML = renderAuth(); return; }
+      if (!S.ses) { app.innerHTML = renderAuth(); return; }
+      if (!S.me) {
+        app.innerHTML = `<div class="main card"><h3>Profil fehlt</h3><p style="font-size:13px;color:#a1a1aa">${esc(S.loadErr || 'Account wurde erstellt, aber Profil in "profiles" fehlt (SQL Teil 2 prüfen).')}</p><button class="btn btn-p" onclick="logout()">Abmelden & neu versuchen</button></div>`;
+        return;
+      }
       const body = S.tab === 'bets' ? renderBets() : S.tab === 'send' ? renderSend() : S.tab === 'circle' ? renderCircle() : renderTx();
       app.innerHTML = `
         <header class="hdr"><b>${esc(S.me.username)}</b>
